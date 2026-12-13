@@ -98,7 +98,7 @@ class FakeClient:
         self.connected = False
 
 
-def make_controller(actions=("scan",), **kwargs):
+def make_controller(actions=("scan",), *, session_checker=None, **kwargs):
     clients: list[FakeClient] = []
     saved: list[tuple[int, str, str]] = []
 
@@ -110,9 +110,60 @@ def make_controller(actions=("scan",), **kwargs):
     controller = ob.LoginController(
         client_factory=factory,
         save_session=lambda api_id, api_hash, session: saved.append((api_id, api_hash, session)),
+        session_checker=session_checker,
         **kwargs,
     )
     return controller, clients, saved
+
+
+class FakeSessionClient:
+    def __init__(self, *, error=None, connected=True):
+        self.error = error
+        self.connected = connected
+        self.disconnects = 0
+
+    async def connect(self) -> None:
+        self.connected = True
+
+    def is_connected(self) -> bool:
+        return self.connected
+
+    async def get_me(self):
+        if self.error is not None:
+            raise self.error
+        return FakeUser()
+
+    async def disconnect(self) -> None:
+        self.disconnects += 1
+        self.connected = False
+
+
+def valid_session_string() -> str:
+    """A syntactically valid (but fake) StringSession for the unit tests."""
+    from telethon.crypto import AuthKey
+    from telethon.sessions import StringSession
+
+    session = StringSession()
+    session.set_dc(2, "149.154.167.51", 443)
+    session.auth_key = AuthKey(bytes(range(256)))
+    return session.save()
+
+
+def session_checker(state=None, *, error=None, calls=None):
+    async def check(api_id, api_hash, session):
+        if calls is not None:
+            calls.append(session)
+        if error is not None:
+            raise error
+        return state
+
+    return check
+
+
+def store_session(session="fake-session"):
+    from tgsearch_mcp.config import Config, save_config
+
+    save_config(Config(api_id=API_ID, api_hash=API_HASH, session=session))
 
 
 async def wait_state(controller, *states, timeout=2.0):
@@ -312,6 +363,15 @@ def test_qr_svg_is_responsive_and_well_formed():
     assert "viewBox" in svg
 
 
+def test_page_checks_the_session_before_claiming_connection():
+    import re
+
+    script = re.search(r"<script>(.*)</script>", ob.PAGE, re.S).group(1)
+    assert "show('checking')" in script
+    assert "cfg.session_state === 'revoked'" in script
+    assert script.index("show('checking')") < script.index("cfg.session_state === 'revoked'")
+
+
 def test_page_script_only_touches_elements_that_exist():
     import re
 
@@ -355,6 +415,74 @@ def test_language_defaults_to_the_browser_and_is_switchable():
     assert "localStorage.setItem('tgsearch.lang'" in script
     assert 'data-lang="ru"' in ob.PAGE and 'data-lang="en"' in ob.PAGE
     assert script.rindex("lang = detectLang()") < script.rindex("boot();")
+
+
+# --------------------------------------------------------------------------- #
+# Stored session check
+# --------------------------------------------------------------------------- #
+
+
+async def test_default_check_accepts_an_authorized_session():
+    client = FakeSessionClient()
+
+    state = await ob._default_session_check(
+        API_ID, API_HASH, valid_session_string(), factory=lambda *_: client
+    )
+
+    assert state == "valid"
+    assert client.disconnects == 1
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        errors.AuthKeyUnregisteredError(request=None),
+        errors.AuthKeyInvalidError(request=None),
+        errors.SessionRevokedError(request=None),
+        errors.UserDeactivatedError(request=None),
+    ],
+)
+async def test_default_check_reports_a_revoked_session(exc):
+    client = FakeSessionClient(error=exc)
+
+    state = await ob._default_session_check(
+        API_ID, API_HASH, valid_session_string(), factory=lambda *_: client
+    )
+
+    assert state == "revoked"
+    assert client.disconnects == 1
+
+
+async def test_default_check_propagates_network_trouble():
+    client = FakeSessionClient(error=ConnectionError("offline"))
+
+    with pytest.raises(ConnectionError):
+        await ob._default_session_check(
+            API_ID, API_HASH, valid_session_string(), factory=lambda *_: client
+        )
+    assert client.disconnects == 1
+
+
+async def test_default_check_treats_an_unreadable_session_as_revoked():
+    state = await ob._default_session_check(API_ID, API_HASH, "not-a-session")
+
+    assert state == "revoked"
+
+
+async def test_controller_does_not_cache_unknown_results():
+    calls: list[str] = []
+
+    async def flaky(api_id, api_hash, session):
+        calls.append(session)
+        if len(calls) == 1:
+            raise ConnectionError("offline")
+        return "valid"
+
+    controller, _, _ = make_controller(session_checker=flaky)
+
+    assert await controller.verify_session(API_ID, API_HASH, "s") == "unknown"
+    assert await controller.verify_session(API_ID, API_HASH, "s") == "valid"
+    assert len(calls) == 2
 
 
 # --------------------------------------------------------------------------- #
@@ -474,6 +602,79 @@ def test_corrupt_stored_credentials_send_the_user_back_to_the_form():
     cfg = load_config()
     assert cfg.api_id == API_ID
     assert cfg.api_hash == API_HASH
+
+
+def test_config_reports_a_valid_stored_session():
+    store_session()
+    calls: list[str] = []
+    controller, _, _ = make_controller(
+        session_checker=session_checker("valid", calls=calls)
+    )
+
+    with http_client(controller) as client:
+        payload = client.get("/api/config", headers={"X-Setup-Key": "setup-key"}).json()
+
+    assert payload["has_session"] is True
+    assert payload["session_state"] == "valid"
+    assert payload["session_source"] == "config"
+    assert calls == ["fake-session"]
+    assert load_config().session == "fake-session"
+
+
+def test_config_clears_a_revoked_session_and_hides_it():
+    store_session()
+    controller, _, _ = make_controller(session_checker=session_checker("revoked"))
+
+    with http_client(controller) as client:
+        payload = client.get("/api/config", headers={"X-Setup-Key": "setup-key"}).json()
+
+    assert payload["has_session"] is False
+    assert payload["session_state"] == "revoked"
+    assert load_config().session is None
+    assert "fake-session" not in json.dumps(payload)
+
+
+def test_config_keeps_the_session_when_telegram_is_unreachable():
+    store_session()
+    controller, _, _ = make_controller(
+        session_checker=session_checker(error=ConnectionError("offline"))
+    )
+
+    with http_client(controller) as client:
+        payload = client.get("/api/config", headers={"X-Setup-Key": "setup-key"}).json()
+
+    assert payload["has_session"] is True
+    assert payload["session_state"] == "unknown"
+    assert load_config().session == "fake-session"
+
+
+def test_session_check_is_cached_for_the_process():
+    store_session()
+    calls: list[str] = []
+    controller, _, _ = make_controller(
+        session_checker=session_checker("valid", calls=calls)
+    )
+
+    with http_client(controller) as client:
+        for _ in range(2):
+            client.get("/api/config", headers={"X-Setup-Key": "setup-key"})
+
+    assert calls == ["fake-session"]
+
+
+def test_revoked_session_from_env_is_reported_but_not_cleared(monkeypatch):
+    store_session()
+    monkeypatch.setenv("TG_SESSION_STRING", "env-session")
+    controller, _, _ = make_controller(session_checker=session_checker("revoked"))
+
+    with http_client(controller) as client:
+        payload = client.get("/api/config", headers={"X-Setup-Key": "setup-key"}).json()
+
+    assert payload["has_session"] is False
+    assert payload["session_state"] == "revoked"
+    assert payload["session_source"] == "env"
+    stored = json.loads(config_path().read_text(encoding="utf-8"))
+    assert stored["session"] == "fake-session"
 
 
 def test_password_endpoint_requires_a_password():

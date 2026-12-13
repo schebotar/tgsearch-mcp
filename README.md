@@ -40,9 +40,15 @@ credentials, shows the QR code as an image, asks for the two-step password when
 the account has one, and ends with a ready-made config for OpenCode, Claude Code,
 Claude Desktop or Cursor.
 
+If a session is already stored, the page first asks Telegram whether it still
+works. A revoked session is removed from `config.json` and replaced with a fresh
+QR login instead of being reported as connected; when Telegram is unreachable the
+session is kept and the page only warns that it could not be checked.
+
 The page listens on loopback only, is protected by a one-time key printed in
-the terminal, and writes nothing until the login finishes. It speaks Russian and
-English (the `RU`/`EN` switch is in the corner; the first visit follows the
+the terminal, and stores a new session only when the login finishes (the one
+exception is removing a session Telegram has already revoked). It speaks Russian
+and English (the `RU`/`EN` switch is in the corner; the first visit follows the
 browser language). Use `--port` when 8765 is busy and `--no-browser` over SSH
 (then forward the port: `ssh -L 8765:127.0.0.1:8765 <host>`). The terminal flow
 below does the same thing without a browser.

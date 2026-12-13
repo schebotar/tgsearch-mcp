@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import re
 import secrets
 import shlex
@@ -49,6 +50,9 @@ PORT_SPAN = 10
 #: tokens themselves expire every 30 seconds; the loop refreshes them.
 LOGIN_TTL_SECONDS = 600
 PASSWORD_ATTEMPTS = 3
+#: A stored session is checked against Telegram before the page claims it is
+#: connected. Keep the boot fast even when the network is down.
+SESSION_CHECK_TIMEOUT = 15.0
 
 _ACTIVE_STATES = ("pending", "password")
 _API_HASH_RE = re.compile(r"^[0-9a-fA-F]{32}$")
@@ -155,6 +159,62 @@ def _default_client(api_id: int, api_hash: str) -> TelegramClient:
     )
 
 
+def _session_client(session: StringSession, api_id: int, api_hash: str) -> TelegramClient:
+    return TelegramClient(
+        session,
+        api_id,
+        api_hash,
+        device_model="tgsearch-mcp",
+        system_version="Linux",
+        app_version=__version__,
+        receive_updates=False,
+        connection_retries=1,
+        retry_delay=1,
+        flood_sleep_threshold=0,
+        timeout=SESSION_CHECK_TIMEOUT,
+    )
+
+
+async def _default_session_check(
+    api_id: int,
+    api_hash: str,
+    session: str,
+    *,
+    factory: Callable[[StringSession, int, str], Any] | None = None,
+) -> str:
+    """Ask Telegram whether the stored session still works.
+
+    Returns ``"valid"`` or ``"revoked"``. Network trouble, FloodWait and other
+    Telegram errors propagate: they say nothing about the session, so the page
+    must not drop it. ``get_me`` is used instead of ``is_user_authorized``
+    because the latter swallows every RPCError, including a revocation.
+    """
+    try:
+        stored = StringSession(session)
+    except Exception:  # noqa: BLE001 - unreadable locally, unusable anyway
+        return "revoked"
+    make_client = factory or _session_client
+    client = make_client(stored, api_id, api_hash)
+    try:
+        async def probe() -> None:
+            await client.connect()
+            if not client.is_connected():
+                raise ConnectionError("Could not connect to Telegram.")
+            await client.get_me()
+
+        await asyncio.wait_for(probe(), SESSION_CHECK_TIMEOUT)
+        return "valid"
+    except Exception as exc:  # noqa: BLE001 - classified through error_payload
+        code = error_payload(exc).get("error")
+        if code in {"session_invalid", "account_unavailable"} or isinstance(
+            exc, errors.UnauthorizedError
+        ):
+            return "revoked"
+        raise
+    finally:
+        await _disconnect(client)
+
+
 def _save_to_config(api_id: int, api_hash: str, session: str) -> None:
     cfg = load_config()
     cfg.api_id = api_id
@@ -190,15 +250,19 @@ class LoginController:
         *,
         client_factory: Callable[[int, str], Any] | None = None,
         save_session: Callable[[int, str, str], None] | None = None,
+        session_checker: Callable[[int, str, str], Any] | None = None,
         ttl: float = LOGIN_TTL_SECONDS,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._client_factory = client_factory or _default_client
         self._save_session = save_session or _save_to_config
+        self._session_checker = session_checker or _default_session_check
         self._ttl = ttl
         self._clock = clock
         self._pending: PendingLogin | None = None
         self._lock = asyncio.Lock()
+        self._check_lock = asyncio.Lock()
+        self._checked_session: tuple[str, str] | None = None
 
     @property
     def pending(self) -> PendingLogin | None:
@@ -231,6 +295,28 @@ class LoginController:
             self._pending = pending
             pending.task = asyncio.create_task(self._watch(pending), name="tgsearch-login")
             return pending
+
+    async def verify_session(self, api_id: int, api_hash: str, session: str) -> str:
+        """Return ``"valid"``, ``"revoked"`` or ``"unknown"`` for a session.
+
+        Telegram is asked once per session string per process; a network error
+        is reported as ``"unknown"`` so a revoked-looking state can never be
+        caused by a flaky connection.
+        """
+        async with self._check_lock:
+            cached = self._checked_session
+            if cached is not None and cached[0] == session:
+                return cached[1]
+            try:
+                state = await self._session_checker(api_id, api_hash, session)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - unreachable Telegram is not a revocation
+                return "unknown"
+            if state not in {"valid", "revoked"}:
+                return "unknown"
+            self._checked_session = (session, state)
+            return state
 
     async def submit_password(self, password: str) -> PendingLogin:
         pending = self._pending
@@ -410,6 +496,10 @@ def _stored_credentials(cfg: Any) -> tuple[int, str] | None:
         return None
 
 
+def _session_from_env() -> bool:
+    return bool(os.environ.get("TG_SESSION_STRING", "").strip())
+
+
 def client_snippets(binary: str | None = None) -> list[dict[str, str]]:
     binary = binary or shutil.which("tgsearch-mcp") or "tgsearch-mcp"
     command = shlex.join([binary, "serve"])
@@ -557,11 +647,29 @@ def create_app(
     async def config_view(_request: Request) -> Response:
         cfg = load_config()
         stored = _stored_credentials(cfg)
+        state = "absent"
+        source = None
+        if cfg.session_configured:
+            source = "env" if _session_from_env() else "config"
+            if stored is None:
+                # Without api_id/api_hash the session cannot be checked.
+                state = "unknown"
+            else:
+                state = await controller.verify_session(stored[0], stored[1], cfg.session)
+            if state == "revoked" and source == "config":
+                fresh = load_config()
+                # A finished login in another tab may have replaced the session.
+                if fresh.session == cfg.session:
+                    fresh.session = None
+                    save_config(fresh)
+            # A session from TG_SESSION_STRING is the user's to remove.
         return JSONResponse(
             {
                 "ok": True,
                 "has_api": stored is not None,
-                "has_session": cfg.session_configured,
+                "has_session": cfg.session_configured and state != "revoked",
+                "session_state": state,
+                "session_source": source,
                 "api_id": stored[0] if stored else None,
                 "config_path": str(config_path()),
             }
@@ -699,7 +807,7 @@ def run_setup(*, port: int = DEFAULT_PORT, open_browser: bool = True) -> int:
             ),
             file=sys.stderr,
         )
-    print("  Ctrl+C stops the server; nothing is written until login finishes.", file=sys.stderr)
+    print("  Ctrl+C stops the server; a new session is written only after login.", file=sys.stderr)
 
     if open_browser:
         threading.Timer(0.7, _open_browser, args=(url,)).start()
@@ -727,8 +835,6 @@ def _open_browser(url: str) -> None:
 
 
 def _looks_like_ssh() -> bool:
-    import os
-
     return bool(os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"))
 
 
@@ -757,6 +863,7 @@ PAGE = """<!doctype html>
     --link: #89b4fa;     /* blue */
     --ok: #a6e3a1;       /* green */
     --bad: #f38ba8;      /* red */
+    --warn: #f9e2af;     /* yellow */
     --code-bg: #11111b;  /* crust */
     --shadow: 0 1px 2px rgba(17, 17, 27, .55);
   }
@@ -836,6 +943,9 @@ PAGE = """<!doctype html>
   @keyframes spin { to { transform: rotate(360deg); } }
   .banner { border-radius: 10px; padding: 12px 14px; font-size: 14px; margin-bottom: 16px; }
   .banner.bad { background: color-mix(in srgb, var(--bad) 12%, transparent); color: var(--bad); }
+  .banner.warn { background: color-mix(in srgb, var(--warn) 12%, transparent); color: var(--warn); }
+  .check { display: flex; align-items: center; gap: 14px; }
+  .check p { margin: 0; color: var(--muted); }
   .banner .detail { color: var(--muted); font-size: 13px; margin-top: 6px; word-break: break-word; }
   .account { display: flex; align-items: center; gap: 10px; margin: 4px 0 18px; }
   .account .name { font-weight: 600; }
@@ -876,6 +986,13 @@ PAGE = """<!doctype html>
     <li data-step="3" data-i18n="step3"></li>
   </ol>
 
+  <section class="card" id="checking" hidden>
+    <div class="check">
+      <div class="spinner"></div>
+      <p data-i18n="checking_lead"></p>
+    </div>
+  </section>
+
   <section class="card" id="creds" hidden>
     <h2 data-i18n="creds_title"></h2>
     <p class="lead" data-i18n="creds_lead"></p>
@@ -909,6 +1026,7 @@ PAGE = """<!doctype html>
 
   <section class="card" id="qr" hidden>
     <h2 data-i18n="qr_title"></h2>
+    <div id="qr-notice"></div>
     <p class="lead" data-i18n-html="qr_lead"></p>
     <div class="qr" id="qr-box"><div class="spinner"></div></div>
     <p class="qr-hint" data-i18n="qr_hint"></p>
@@ -932,6 +1050,7 @@ PAGE = """<!doctype html>
 
   <section class="card" id="done" hidden>
     <h2 id="done-title"></h2>
+    <div id="done-warning"></div>
     <div id="done-error"></div>
     <div class="account" id="account" hidden>
       <div>
@@ -966,7 +1085,7 @@ PAGE = """<!doctype html>
 <script>
 const KEY = new URLSearchParams(location.search).get('k') || '';
 const $ = (id) => document.getElementById(id);
-const SECTIONS = ['creds', 'qr', 'password', 'done', 'error'];
+const SECTIONS = ['checking', 'creds', 'qr', 'password', 'done', 'error'];
 
 const I18N = {
   en: {
@@ -995,6 +1114,10 @@ const I18N = {
     qr_lead: 'Telegram → Settings → Devices → <em>Link Desktop Device</em>.',
     qr_hint: 'The code refreshes on its own — scan the one on screen.',
     qr_cancel: 'Cancel',
+    checking_lead: 'Checking the saved Telegram session…',
+    notice_revoked: 'The saved session was revoked in Telegram. Scan the QR code to sign in again.',
+    notice_env_revoked: 'The saved session was revoked in Telegram and it comes from TG_SESSION_STRING. Remove that variable, then scan the QR code again.',
+    notice_unverified: 'Telegram did not answer the session check. The session is still saved; if the tools fail, open setup again.',
 
     pw_title: 'Two-step verification password',
     pw_lead: 'The account is protected by a password you set in Telegram.',
@@ -1070,6 +1193,10 @@ const I18N = {
     qr_lead: 'Telegram → Настройки → Устройства → <em>Подключить устройство</em>.',
     qr_hint: 'Код обновляется сам — сканируйте тот, что на экране.',
     qr_cancel: 'Отмена',
+    checking_lead: 'Проверяю сохранённую сессию Telegram…',
+    notice_revoked: 'Сохранённая сессия отозвана в Telegram. Отсканируйте QR-код, чтобы войти заново.',
+    notice_env_revoked: 'Сохранённая сессия отозвана в Telegram, и она задана через TG_SESSION_STRING. Уберите эту переменную и отсканируйте QR-код заново.',
+    notice_unverified: 'Telegram не ответил на проверку сессии. Сессия сохранена; если инструменты не работают, откройте setup ещё раз.',
 
     pw_title: 'Пароль двухэтапной проверки',
     pw_lead: 'Аккаунт защищён паролем, который вы задали в Telegram.',
@@ -1197,16 +1324,16 @@ function setLang(next) {
 
 function show(name) {
   for (const id of SECTIONS) $(id).hidden = id !== name;
-  const active = { creds: 1, qr: 2, password: 2, done: 3, error: 3 }[name] || 1;
+  const active = { checking: 2, creds: 1, qr: 2, password: 2, done: 3, error: 3 }[name] || 1;
   for (const li of $('steps').children) {
     li.dataset.active = String(Number(li.dataset.step) === active);
     li.dataset.done = String(Number(li.dataset.step) < active);
   }
 }
 
-function banner(text, detail) {
+function banner(text, detail, kind) {
   const box = document.createElement('div');
-  box.className = 'banner bad';
+  box.className = 'banner ' + (kind || 'bad');
   box.textContent = text;
   if (detail) {
     const small = document.createElement('div');
@@ -1358,8 +1485,11 @@ function pollEvery(ms) {
   pollTimer = setInterval(poll, ms);
 }
 
-async function startLogin(withCredentials) {
+async function startLogin(withCredentials, options) {
+  const notice = options && options.notice;
   show('qr');
+  $('qr-notice').replaceChildren(notice ? banner(t(notice), '', 'warn') : '');
+  $('done-warning').replaceChildren();
   $('qr-box').innerHTML = '<div class="spinner"></div>';
   $('creds-status').textContent = t('connecting');
   const payload = {};
@@ -1385,14 +1515,21 @@ async function startLogin(withCredentials) {
 }
 
 async function boot() {
+  show('checking');
   const cfg = await call('/api/config');
+  if (!cfg.ok) {
+    show('error');
+    $('error-body').replaceChildren(banner(t('config_failed'), cfg.message || ''));
+    return;
+  }
   if (cfg.config_path) {
     configPath = cfg.config_path;
     if ($('config-path')) $('config-path').textContent = configPath;
   }
-  if (!cfg.ok) {
-    show('error');
-    $('error-body').replaceChildren(banner(t('config_failed'), cfg.message || ''));
+  if (cfg.session_state === 'revoked') {
+    startLogin(false, {
+      notice: cfg.session_source === 'env' ? 'notice_env_revoked' : 'notice_revoked',
+    });
     return;
   }
   if (cfg.has_session) {
@@ -1400,6 +1537,9 @@ async function boot() {
     doneVariant = 'already';
     snippets = info.snippets || [];
     activeSnippet = 0;
+    $('done-warning').replaceChildren(
+      cfg.session_state === 'unknown' ? banner(t('notice_unverified'), '', 'warn') : ''
+    );
     show('done');
     renderDoneText();
     drawSnippets();
