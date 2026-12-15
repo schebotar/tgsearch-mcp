@@ -67,7 +67,10 @@ class FakeService(TelegramService):
         self.calls += 1
         if not self.responses:
             raise AssertionError("unexpected Telegram call")
-        return self.responses.pop(0)
+        item = self.responses.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
 
 
 @pytest.fixture
@@ -463,3 +466,259 @@ async def test_index_search_rejects_unknown_chats(index):
     with pytest.raises(TgSearchError) as excinfo:
         await service.index_search("needle", chats=["telegram"])
     assert excinfo.value.code == "chat_not_found"
+
+
+def messages_desc(*ids, prefix="m"):
+    return [make_message(msg_id, f"{prefix}{msg_id}") for msg_id in ids]
+
+
+async def test_index_chat_backfills_history_across_calls(index):
+    channel = make_channel()
+    first = FakeService(
+        index,
+        channel,
+        [
+            collection(messages_desc(*range(250, 150, -1)), channel),
+            collection(messages_desc(*range(150, 130, -1)), channel),
+        ],
+    )
+
+    result = await first.index_chat("@quant", limit=120)
+
+    assert result["backfill"]["done"] is False
+    assert result["indexed_total"] == 120
+    assert result["state"]["backfill_offset_id"] == 131
+
+    second = FakeService(
+        index,
+        channel,
+        [
+            collection(messages_desc(*range(130, 30, -1)), channel),
+            collection(messages_desc(*range(30, 0, -1)), channel),
+        ],
+    )
+    result = await second.index_chat("@quant", limit=200, direction="older")
+
+    assert result["backfill"]["done"] is True
+    assert result["indexed_total"] == 250
+    assert index.count_chat(utils.get_peer_id(channel)) == 250
+    assert index.search("m250")
+    assert index.search("m1")
+
+
+async def test_index_chat_resumes_after_flood_wait_without_gaps(index):
+    channel = make_channel()
+    peer_id = utils.get_peer_id(channel)
+    first = FakeService(
+        index, channel, [collection(messages_desc(*range(10, 5, -1)), channel)]
+    )
+    result = await first.index_chat("@quant", limit=5)
+    assert result["scanned"] == 5
+    assert result["state"]["backfill_offset_id"] == 6
+    assert result["backfill"]["done"] is False
+
+    waiting = FakeService(
+        index,
+        channel,
+        [errors.FloodWaitError(request=None, capture=30)],
+    )
+    result = await waiting.index_chat("@quant", limit=10)
+    assert result["stopped"] == {"reason": "flood_wait", "retry_after": 30}
+    assert result["state"]["backfill_offset_id"] == 6
+    assert index.count_chat(peer_id) == 5
+
+    resumed = FakeService(
+        index, channel, [collection(messages_desc(*range(5, 0, -1)), channel)]
+    )
+    result = await resumed.index_chat("@quant", limit=10, direction="older")
+    assert result["backfill"]["done"] is True
+    assert result["indexed_total"] == 10
+    assert index.count_chat(peer_id) == 10
+    for msg_id in range(1, 11):
+        assert index.search(f"m{msg_id}", chat_id=peer_id)
+
+
+async def test_index_chat_forward_backlog_pages_without_skipping(index):
+    channel = make_channel()
+    peer_id = utils.get_peer_id(channel)
+    initial = FakeService(
+        index, channel, [collection(messages_desc(*range(10, 0, -1)), channel)]
+    )
+    result = await initial.index_chat("@quant", limit=20)
+    assert result["backfill"]["done"] is True
+
+    first = FakeService(
+        index, channel, [collection(messages_desc(*range(35, 25, -1)), channel)]
+    )
+    result = await first.index_chat("@quant", limit=10, direction="new")
+    assert result["state"]["newest_msg_id"] == 35
+    assert result["backfill"]["done"] is True
+    assert result["state"]["forward_offset_id"] == 26
+
+    second = FakeService(
+        index, channel, [collection(messages_desc(*range(25, 15, -1)), channel)]
+    )
+    result = await second.index_chat("@quant", limit=10, direction="new")
+    assert result["state"]["forward_offset_id"] == 16
+
+    third = FakeService(
+        index, channel, [collection(messages_desc(*range(15, 10, -1)), channel)]
+    )
+    result = await third.index_chat("@quant", limit=10, direction="new")
+    assert result["state"]["forward_offset_id"] == 0
+    assert result["indexed_total"] == 35
+    assert index.count_chat(peer_id) == 35
+    assert index.search("m15", chat_id=peer_id)
+    assert index.search("m11", chat_id=peer_id)
+
+
+async def test_index_search_warns_about_partial_backfill(index):
+    channel = make_channel()
+    peer_id = utils.get_peer_id(channel)
+    partial = FakeService(
+        index,
+        channel,
+        [
+            collection(messages_desc(5, 4, prefix="needle"), channel),
+            collection(messages_desc(3, 2, prefix="needle"), channel),
+            collection(messages_desc(1, prefix="needle"), channel),
+        ],
+    )
+    await partial.index_chat("@quant", limit=2)
+    result = await partial.index_search("needle")
+    assert result["partial_index"] is True
+    assert result["partial_chats"][0]["chat_id"] == peer_id
+
+    await partial.index_chat("@quant", limit=2, direction="older")
+    result = await partial.index_search("needle")
+    assert result["partial_index"] is True
+
+    await partial.index_chat("@quant", limit=2, direction="older")
+    result = await partial.index_search("needle")
+    assert "partial_index" not in result
+    assert result["returned"] == 5
+
+
+async def test_index_status_reports_partial_and_complete_chats(index):
+    channel = make_channel()
+    partial = FakeService(
+        index, channel, [collection(messages_desc(5, 4), channel)]
+    )
+    await partial.index_chat("@quant", limit=2)
+
+    channel2 = make_channel(id=222, username="done", title="Done Channel")
+    complete = FakeService(
+        index, channel2, [collection(messages_desc(2, 1), channel2)]
+    )
+    await complete.index_chat("@done", limit=10)
+
+    service = OfflineService(index, make_channel(), [])
+    status = await service.index_status()
+    assert status["summary"] == {"chats": 2, "complete": 1, "partial": 1, "stale": 0}
+    by_chat = {item["chat_id"]: item for item in status["chats"]}
+    assert by_chat[utils.get_peer_id(channel)]["partial"] is True
+    assert by_chat[utils.get_peer_id(channel2)]["backfill_done"] is True
+
+    incomplete = await service.index_status(only_incomplete=True)
+    assert [item["chat_id"] for item in incomplete["chats"]] == [
+        utils.get_peer_id(channel)
+    ]
+    single = await service.index_status(chat="@quant")
+    assert single["returned"] == 1
+    assert single["chats"][0]["username"] == "quant"
+
+
+async def test_index_dialogs_bulk_backfill_and_filters(index):
+    channel = make_channel()
+    channel2 = make_channel(id=222, username="quant2", title="Second")
+    archived = make_channel(id=333, username="arch", title="Archived")
+    dialogs = [
+        (FakeDialog(channel), False),
+        (FakeDialog(channel2), False),
+        (FakeDialog(archived), True),
+    ]
+    service = FakeDialogsService(
+        index,
+        channel,
+        [
+            collection(messages_desc(3, 2), channel),
+            collection(messages_desc(3, 2), channel2),
+        ],
+        dialogs=dialogs,
+    )
+    result = await service.index_dialogs(
+        exclude_archived=True, per_chat_limit=2, total_limit=10
+    )
+    assert result["chats_considered"] == 2
+    assert result["chats_touched"] == 2
+    assert result["scanned"] == 4
+    assert {item["chat_id"] for item in result["partial_chats"]} == {
+        utils.get_peer_id(channel),
+        utils.get_peer_id(channel2),
+    }
+    assert index.count_chat(utils.get_peer_id(archived)) == 0
+
+    resume = FakeDialogsService(
+        index,
+        channel,
+        [
+            collection(messages_desc(1), channel),
+            collection(messages_desc(1), channel2),
+        ],
+        dialogs=dialogs,
+    )
+    result = await resume.index_dialogs(
+        kinds=["supergroup"],
+        exclude_archived=True,
+        per_chat_limit=2,
+        total_limit=10,
+        direction="older",
+    )
+    assert result["partial_chats"] == []
+    assert result["summary"]["complete"] == 2
+    assert result["summary"]["partial"] == 0
+    assert index.count_chat(utils.get_peer_id(channel)) == 3
+    assert index.count_chat(utils.get_peer_id(channel2)) == 3
+
+
+async def test_index_dialogs_stops_on_flood_wait(index):
+    channel = make_channel()
+    channel2 = make_channel(id=222, username="quant2", title="Second")
+    dialogs = [(FakeDialog(channel), False), (FakeDialog(channel2), False)]
+    service = FakeDialogsService(
+        index,
+        channel,
+        [
+            collection(messages_desc(3, 2), channel),
+            errors.FloodWaitError(request=None, capture=45),
+        ],
+        dialogs=dialogs,
+    )
+    result = await service.index_dialogs(per_chat_limit=2, total_limit=10, direction="older")
+    assert result["stopped"] == {"reason": "flood_wait", "retry_after": 45}
+    assert result["chats_touched"] == 2
+    assert index.count_chat(utils.get_peer_id(channel)) == 2
+    assert index.count_chat(utils.get_peer_id(channel2)) == 0
+
+    resumed = FakeDialogsService(
+        index,
+        channel,
+        [
+            collection(messages_desc(1), channel),
+            collection(messages_desc(3, 2), channel2),
+        ],
+        dialogs=dialogs,
+    )
+    result = await resumed.index_dialogs(
+        per_chat_limit=2, total_limit=10, direction="older"
+    )
+    assert "stopped" not in result
+    assert index.count_chat(utils.get_peer_id(channel)) == 3
+    assert index.count_chat(utils.get_peer_id(channel2)) == 2
+
+
+async def test_index_chat_rejects_unknown_direction(index):
+    service = FakeService(index, make_channel(), [])
+    with pytest.raises(TgSearchError) as excinfo:
+        await service.index_chat("@quant", direction="sideways")
+    assert excinfo.value.code == "invalid_argument"

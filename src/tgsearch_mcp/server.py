@@ -19,6 +19,8 @@ Kind = Literal[
 SearchMode = Literal["auto", "any", "raw"]
 ChatSort = Literal["relevance", "activity"]
 IndexSort = Literal["relevance", "date"]
+IndexDirection = Literal["auto", "new", "older"]
+DialogKind = Literal["channel", "supergroup", "group", "user", "bot"]
 
 ChatRef = Annotated[
     str,
@@ -78,6 +80,10 @@ mcp = MCPServer(
         "compare audiences, call tg_get_chat_members for each chat and intersect user_id. "
         "If a search returns nothing, retry with synonyms or mode='any' instead of giving up; "
         "when tg_search_index returns relaxed=true the words were OR-matched and need checking. "
+        "For large histories use tg_index_dialogs to backfill and refresh the local index, "
+        "tg_index_status to see which chats are not fully backfilled yet, and when "
+        "tg_search_index sets partial_index=true continue older history with "
+        "tg_index_chat(direction='older'). "
         "The server never sends, edits, joins or deletes anything."
     ),
     lifespan=_lifespan,
@@ -350,16 +356,98 @@ async def tg_index_chat(
     reset: Annotated[
         bool, Field(description="Drop the existing local index for this chat first.")
     ] = False,
+    direction: Annotated[
+        IndexDirection,
+        Field(
+            description=(
+                "auto = refresh new messages, then continue older history with the "
+                "remaining budget; new = only messages newer than the indexed maximum; "
+                "older = only backfill older history."
+            )
+        ),
+    ] = "auto",
 ) -> dict[str, Any]:
     """Build or update the local SQLite FTS5 index for one chat.
 
-    Incremental by default: only messages newer than the indexed maximum are
-    fetched. Use it for large histories you query repeatedly, then search it
-    instantly with tg_search_index. On FloodWait the response carries
-    `stopped.retry_after`; re-run later to continue.
+    Tracks two independent cursors: new messages since the indexed maximum and
+    resumable backfill down through older history. `auto` refreshes new messages
+    and spends the remaining budget on the backfill, so repeated calls
+    eventually cover the whole history. On FloodWait the response carries
+    `stopped.retry_after`; cursors are saved, re-run later to continue from the
+    same place. `state.backfill_done=false` means older history may still be
+    missing. Use tg_index_dialogs for many chats and tg_index_status for
+    coverage.
     """
     service = await get_service()
-    return await _safe(service.index_chat(chat, limit=limit, since_id=since_id, reset=reset))
+    return await _safe(
+        service.index_chat(
+            chat, limit=limit, since_id=since_id, reset=reset, direction=direction
+        )
+    )
+
+
+@mcp.tool()
+async def tg_index_dialogs(
+    kinds: Annotated[
+        list[DialogKind] | None,
+        Field(description="Only dialogs of these kinds. Omit for all dialogs."),
+    ] = None,
+    exclude_archived: Annotated[
+        bool, Field(description="Skip archived dialogs.")
+    ] = False,
+    per_chat_limit: Annotated[
+        int,
+        Field(ge=1, le=20000, description="Max messages to scan per chat in this call."),
+    ] = 1000,
+    total_limit: Annotated[
+        int,
+        Field(ge=1, le=100000, description="Max messages to scan across all chats in this call."),
+    ] = 10000,
+    direction: Annotated[
+        IndexDirection,
+        Field(description="auto = new messages then older history; new / older only."),
+    ] = "auto",
+) -> dict[str, Any]:
+    """Index the account's dialogs with the local FTS5 index in one call.
+
+    Walks through dialogs within `per_chat_limit` / `total_limit` budgets.
+    Every chat keeps its own saved cursors, so calling it again continues the
+    backfill and refreshes new messages. On FloodWait it stops and reports
+    `stopped.retry_after`; `partial_chats` lists chats whose older history is
+    not fully backfilled yet.
+    """
+    service = await get_service()
+    return await _safe(
+        service.index_dialogs(
+            kinds=list(kinds) if kinds else None,
+            exclude_archived=exclude_archived,
+            per_chat_limit=per_chat_limit,
+            total_limit=total_limit,
+            direction=direction,
+        )
+    )
+
+
+@mcp.tool()
+async def tg_index_status(
+    chat: Annotated[
+        str | None, Field(description="Limit to one indexed chat (ref or numeric id).")
+    ] = None,
+    limit: Annotated[int, Field(ge=1, le=200, description="Max chats to return.")] = 50,
+    only_incomplete: Annotated[
+        bool, Field(description="Only chats whose older history is not fully backfilled.")
+    ] = False,
+) -> dict[str, Any]:
+    """Show local index coverage per chat, offline.
+
+    Returns per-chat message count, oldest/newest indexed dates, whether the
+    backfill is complete (`backfill_done`, `partial`), and whether the last sync
+    is stale. Use it to find chats that still need indexing.
+    """
+    service = await get_service()
+    return await _safe(
+        service.index_status(chat=chat, limit=limit, only_incomplete=only_incomplete)
+    )
 
 
 @mcp.tool()

@@ -28,6 +28,8 @@ def test_tool_catalog_is_read_only():
         "tg_search_global",
         "tg_get_messages",
         "tg_index_chat",
+        "tg_index_dialogs",
+        "tg_index_status",
         "tg_search_index",
     }
     assert not {"send", "delete", "edit", "join", "leave"} & names
@@ -46,6 +48,23 @@ def test_search_tools_expose_cross_chat_filters():
 
     chat_schema = tools["tg_find_chats"].input_schema["properties"]
     assert {"active_within_days", "sort"} <= set(chat_schema)
+
+    index_chat_schema = tools["tg_index_chat"].input_schema["properties"]
+    assert index_chat_schema["direction"]["enum"] == ["auto", "new", "older"]
+    assert {"per_chat_limit", "total_limit", "kinds"} <= set(
+        tools["tg_index_dialogs"].input_schema["properties"]
+    )
+    assert {"only_incomplete", "chat"} <= set(
+        tools["tg_index_status"].input_schema["properties"]
+    )
+
+
+def test_tg_index_status_works_offline_on_empty_index():
+    result = asyncio.run(server.mcp.call_tool("tg_index_status", {}))
+    payload = result.structured_content
+    assert payload["ok"] is True
+    assert payload["chats"] == []
+    assert "tg_index_chat" in payload["note"]
 
 
 def test_tg_status_without_credentials_is_soft_failure():

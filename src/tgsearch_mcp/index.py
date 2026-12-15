@@ -53,9 +53,25 @@ CREATE TABLE IF NOT EXISTS index_state (
     chat_id INTEGER PRIMARY KEY,
     last_msg_id INTEGER NOT NULL DEFAULT 0,
     last_sync_ts INTEGER NOT NULL,
-    total INTEGER NOT NULL DEFAULT 0
+    total INTEGER NOT NULL DEFAULT 0,
+    backfill_offset_id INTEGER NOT NULL DEFAULT 0,
+    backfill_done INTEGER NOT NULL DEFAULT 0,
+    forward_offset_id INTEGER NOT NULL DEFAULT 0,
+    forward_floor_id INTEGER NOT NULL DEFAULT 0
 );
 """
+
+STALE_AFTER_SECONDS = 7 * 86400
+
+_STATE_DEFAULTS = {
+    "last_msg_id": 0,
+    "last_sync_ts": 0,
+    "total": 0,
+    "backfill_offset_id": 0,
+    "backfill_done": 0,
+    "forward_offset_id": 0,
+    "forward_floor_id": 0,
+}
 
 
 class MessageIndex:
@@ -101,6 +117,33 @@ class MessageIndex:
         }
         if "reply_to_msg_id" not in columns:
             self._db.execute("ALTER TABLE messages ADD COLUMN reply_to_msg_id INTEGER")
+        state_columns = {
+            row[1] for row in self._db.execute("PRAGMA table_info(index_state)").fetchall()
+        }
+        for column in ("forward_offset_id", "forward_floor_id"):
+            if state_columns and column not in state_columns:
+                self._db.execute(
+                    f"ALTER TABLE index_state ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
+                )
+        if state_columns and "backfill_offset_id" not in state_columns:
+            self._db.execute(
+                "ALTER TABLE index_state ADD COLUMN backfill_offset_id INTEGER NOT NULL DEFAULT 0"
+            )
+            self._db.execute(
+                "ALTER TABLE index_state ADD COLUMN backfill_done INTEGER NOT NULL DEFAULT 0"
+            )
+            # Existing rows were scanned from the newest message down: continue
+            # the backfill below the oldest message already present.
+            self._db.execute(
+                """
+                UPDATE index_state SET
+                    backfill_offset_id = COALESCE(
+                        (SELECT MIN(msg_id) FROM messages m WHERE m.chat_id = index_state.chat_id),
+                        0
+                    ),
+                    backfill_done = 0
+                """
+            )
 
     def upsert_chat(self, chat_id: int, title: str | None, username: str | None, kind: str | None) -> None:
         with self._lock, self._db:
@@ -117,38 +160,45 @@ class MessageIndex:
                 (int(chat_id), title, username, kind, int(time.time())),
             )
 
-    def upsert_messages(self, rows: Iterable[dict[str, Any]]) -> int:
-        keys = (
-            "chat_id",
-            "msg_id",
-            "date",
-            "sender_id",
-            "sender_name",
-            "text",
-            "has_media",
-            "topic_id",
-            "reply_to_msg_id",
+    _ROW_KEYS = (
+        "chat_id",
+        "msg_id",
+        "date",
+        "sender_id",
+        "sender_name",
+        "text",
+        "has_media",
+        "topic_id",
+        "reply_to_msg_id",
+    )
+
+    def _write_rows(self, rows: Iterable[dict[str, Any]]) -> int:
+        prepared = [{key: row.get(key) for key in self._ROW_KEYS} for row in rows]
+        if not prepared:
+            return 0
+        self._db.executemany(
+            """
+            INSERT INTO messages(chat_id, msg_id, date, sender_id, sender_name, text, has_media, topic_id, reply_to_msg_id)
+            VALUES (:chat_id, :msg_id, :date, :sender_id, :sender_name, :text, :has_media, :topic_id, :reply_to_msg_id)
+            ON CONFLICT(chat_id, msg_id) DO UPDATE SET
+                date = excluded.date,
+                sender_id = excluded.sender_id,
+                sender_name = excluded.sender_name,
+                text = excluded.text,
+                has_media = excluded.has_media,
+                topic_id = excluded.topic_id,
+                reply_to_msg_id = excluded.reply_to_msg_id
+            """,
+            prepared,
         )
-        prepared = [{key: row.get(key) for key in keys} for row in rows]
+        return len(prepared)
+
+    def upsert_messages(self, rows: Iterable[dict[str, Any]]) -> int:
+        prepared = list(rows)
         if not prepared:
             return 0
         with self._lock, self._db:
-            self._db.executemany(
-                """
-                INSERT INTO messages(chat_id, msg_id, date, sender_id, sender_name, text, has_media, topic_id, reply_to_msg_id)
-                VALUES (:chat_id, :msg_id, :date, :sender_id, :sender_name, :text, :has_media, :topic_id, :reply_to_msg_id)
-                ON CONFLICT(chat_id, msg_id) DO UPDATE SET
-                    date = excluded.date,
-                    sender_id = excluded.sender_id,
-                    sender_name = excluded.sender_name,
-                    text = excluded.text,
-                    has_media = excluded.has_media,
-                    topic_id = excluded.topic_id,
-                    reply_to_msg_id = excluded.reply_to_msg_id
-                """,
-                prepared,
-            )
-        return len(prepared)
+            return self._write_rows(prepared)
 
     def delete_chat(self, chat_id: int) -> None:
         with self._lock, self._db:
@@ -190,6 +240,132 @@ class MessageIndex:
             ).fetchone()
         return int(row[0]) if row is not None else None
 
+    def _state_row(self, chat_id: int) -> dict[str, Any]:
+        row = self._db.execute(
+            "SELECT * FROM index_state WHERE chat_id = ?", (int(chat_id),)
+        ).fetchone()
+        if row is None:
+            return dict(_STATE_DEFAULTS)
+        value = {key: row[key] for key in _STATE_DEFAULTS}
+        return value
+
+    def get_state(self, chat_id: int) -> dict[str, Any]:
+        """Indexing state of one chat; defaults when the chat was never indexed."""
+        with self._lock:
+            state = self._state_row(chat_id)
+            stats = self._message_stats(chat_id)
+        return self._state_payload(int(chat_id), state, stats)
+
+    @staticmethod
+    def _state_payload(
+        chat_id: int, state: dict[str, Any], stats: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        stats = stats or {}
+        return {
+            "chat_id": chat_id,
+            "newest_msg_id": int(state["last_msg_id"] or 0),
+            "last_msg_id": int(state["last_msg_id"] or 0),
+            "backfill_offset_id": int(state["backfill_offset_id"] or 0),
+            "backfill_done": bool(state["backfill_done"]),
+            "forward_offset_id": int(state["forward_offset_id"] or 0),
+            "forward_floor_id": int(state["forward_floor_id"] or 0),
+            "last_sync_ts": int(state["last_sync_ts"] or 0),
+            "total": int(state["total"] or 0),
+            "messages": int(stats.get("messages") or 0),
+            "oldest_msg_id": stats.get("oldest_msg_id"),
+            "newest_indexed_id": stats.get("newest_msg_id"),
+            "oldest_ts": stats.get("oldest_ts"),
+            "newest_ts": stats.get("newest_ts"),
+            "oldest_date": iso_from_ts(stats.get("oldest_ts")),
+            "newest_date": iso_from_ts(stats.get("newest_ts")),
+        }
+
+    def _message_stats(self, chat_id: int) -> dict[str, Any]:
+        row = self._db.execute(
+            """
+            SELECT COUNT(*) AS messages, MIN(msg_id) AS oldest_msg_id,
+                   MAX(msg_id) AS newest_msg_id, MIN(date) AS oldest_ts,
+                   MAX(date) AS newest_ts
+            FROM messages WHERE chat_id = ?
+            """,
+            (int(chat_id),),
+        ).fetchone()
+        return dict(row) if row is not None else {}
+
+    def apply_chunk(
+        self,
+        chat_id: int,
+        rows: Iterable[dict[str, Any]],
+        *,
+        newest_msg_id: int | None = None,
+        backfill_offset_id: int | None = None,
+        backfill_done: bool | None = None,
+        forward_offset_id: int | None = None,
+        forward_floor_id: int | None = None,
+    ) -> int:
+        """Persist message rows and cursor updates in one transaction.
+
+        The cursor can never move past messages that were not stored: either
+        both the rows and the new state are committed or neither is.
+        """
+        prepared = list(rows)
+        with self._lock, self._db:
+            written = self._write_rows(prepared)
+            state = self._state_row(chat_id)
+            newest = max(int(state["last_msg_id"] or 0), int(newest_msg_id or 0))
+            offset = (
+                int(state["backfill_offset_id"] or 0)
+                if backfill_offset_id is None
+                else int(backfill_offset_id)
+            )
+            done = (
+                int(state["backfill_done"] or 0)
+                if backfill_done is None
+                else int(bool(backfill_done))
+            )
+            fwd_offset = (
+                int(state["forward_offset_id"] or 0)
+                if forward_offset_id is None
+                else int(forward_offset_id)
+            )
+            fwd_floor = (
+                int(state["forward_floor_id"] or 0)
+                if forward_floor_id is None
+                else int(forward_floor_id)
+            )
+            total = self._db.execute(
+                "SELECT COUNT(*) FROM messages WHERE chat_id = ?", (int(chat_id),)
+            ).fetchone()[0]
+            self._db.execute(
+                """
+                INSERT INTO index_state(
+                    chat_id, last_msg_id, last_sync_ts, total,
+                    backfill_offset_id, backfill_done,
+                    forward_offset_id, forward_floor_id
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(chat_id) DO UPDATE SET
+                    last_msg_id = excluded.last_msg_id,
+                    last_sync_ts = excluded.last_sync_ts,
+                    total = excluded.total,
+                    backfill_offset_id = excluded.backfill_offset_id,
+                    backfill_done = excluded.backfill_done,
+                    forward_offset_id = excluded.forward_offset_id,
+                    forward_floor_id = excluded.forward_floor_id
+                """,
+                (
+                    int(chat_id),
+                    newest,
+                    int(time.time()),
+                    int(total),
+                    offset,
+                    done,
+                    fwd_offset,
+                    fwd_floor,
+                ),
+            )
+        return written
+
     def set_state(self, chat_id: int, last_msg_id: int) -> None:
         with self._lock, self._db:
             total = self._db.execute(
@@ -206,6 +382,101 @@ class MessageIndex:
                 """,
                 (int(chat_id), int(last_msg_id), int(time.time()), int(total)),
             )
+
+    def list_states(
+        self,
+        *,
+        limit: int = 50,
+        chat_ids: list[int] | None = None,
+        only_incomplete: bool = False,
+        now: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Per-chat coverage of the local index, newest sync first."""
+        now = int(now if now is not None else time.time())
+        stale_cutoff = now - STALE_AFTER_SECONDS
+        sql = """
+            SELECT c.chat_id, c.title, c.username, c.type,
+                   s.last_msg_id, s.last_sync_ts, s.total,
+                   s.backfill_offset_id, s.backfill_done,
+                   COUNT(m.msg_id) AS messages, MIN(m.msg_id) AS oldest_msg_id,
+                   MIN(m.date) AS oldest_ts, MAX(m.date) AS newest_ts
+            FROM chats c
+            LEFT JOIN index_state s ON s.chat_id = c.chat_id
+            LEFT JOIN messages m ON m.chat_id = c.chat_id
+        """
+        params: list[Any] = []
+        wheres: list[str] = []
+        if chat_ids:
+            placeholders = ", ".join("?" for _ in chat_ids)
+            wheres.append(f"c.chat_id IN ({placeholders})")
+            params.extend(int(value) for value in chat_ids)
+        if only_incomplete:
+            wheres.append("COALESCE(s.backfill_done, 0) = 0")
+        if wheres:
+            sql += " WHERE " + " AND ".join(wheres)
+        sql += " GROUP BY c.chat_id ORDER BY s.last_sync_ts DESC, c.chat_id LIMIT ?"
+        params.append(max(1, int(limit)))
+        with self._lock:
+            rows = self._db.execute(sql, params).fetchall()
+        out = []
+        for row in rows:
+            done = bool(row["backfill_done"])
+            last_sync_ts = int(row["last_sync_ts"] or 0)
+            item: dict[str, Any] = {
+                "chat_id": row["chat_id"],
+                "title": row["title"],
+                "type": row["type"],
+                "messages": int(row["messages"] or 0),
+                "newest_msg_id": int(row["last_msg_id"] or 0),
+                "oldest_msg_id": row["oldest_msg_id"],
+                "oldest_date": iso_from_ts(row["oldest_ts"]),
+                "newest_date": iso_from_ts(row["newest_ts"]),
+                "backfill_offset_id": int(row["backfill_offset_id"] or 0),
+                "backfill_done": done,
+                "partial": not done,
+                "last_sync_ts": last_sync_ts,
+                "last_sync": iso_from_ts(last_sync_ts) if last_sync_ts else None,
+                "stale": last_sync_ts < stale_cutoff,
+            }
+            if row["username"]:
+                item["username"] = row["username"]
+            out.append(item)
+        return out
+
+    def state_summary(self, now: int | None = None) -> dict[str, int]:
+        now = int(now if now is not None else time.time())
+        stale_cutoff = now - STALE_AFTER_SECONDS
+        with self._lock:
+            row = self._db.execute(
+                """
+                SELECT COUNT(*) AS chats,
+                       COALESCE(SUM(CASE WHEN COALESCE(s.backfill_done, 0) = 1 THEN 1 ELSE 0 END), 0) AS complete,
+                       COALESCE(SUM(CASE WHEN COALESCE(s.backfill_done, 0) = 0 THEN 1 ELSE 0 END), 0) AS partial,
+                       COALESCE(SUM(CASE WHEN COALESCE(s.last_sync_ts, 0) < ? THEN 1 ELSE 0 END), 0) AS stale
+                FROM chats c
+                LEFT JOIN index_state s ON s.chat_id = c.chat_id
+                """,
+                (stale_cutoff,),
+            ).fetchone()
+        return {key: int(row[key] or 0) for key in ("chats", "complete", "partial", "stale")}
+
+    def incomplete_chats(self, chat_ids: list[int] | None = None) -> list[dict[str, Any]]:
+        """Chats whose history is not fully backfilled yet."""
+        sql = """
+            SELECT c.chat_id, c.title
+            FROM chats c
+            LEFT JOIN index_state s ON s.chat_id = c.chat_id
+            WHERE COALESCE(s.backfill_done, 0) = 0
+        """
+        params: list[Any] = []
+        if chat_ids:
+            placeholders = ", ".join("?" for _ in chat_ids)
+            sql += f" AND c.chat_id IN ({placeholders})"
+            params.extend(int(value) for value in chat_ids)
+        sql += " ORDER BY c.chat_id LIMIT 50"
+        with self._lock:
+            rows = self._db.execute(sql, params).fetchall()
+        return [{"chat_id": row["chat_id"], "title": row["title"]} for row in rows]
 
     def search(
         self,

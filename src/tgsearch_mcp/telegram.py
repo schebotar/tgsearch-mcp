@@ -977,105 +977,242 @@ class TelegramService:
             response["note"] = "No messages found in the requested range."
         return response
 
+    def _index_rows(
+        self,
+        messages: list[Any],
+        chat_id_value: int,
+        entity: Any,
+        users: dict[int, Any],
+        chats: dict[int, Any],
+        text_limit: int,
+    ) -> list[dict[str, Any]]:
+        rows = []
+        for message in messages:
+            text = (message.message or "")[:text_limit]
+            topic = topic_id_of(message)
+            reply = getattr(message, "reply_to", None)
+            reply_id = getattr(reply, "reply_to_msg_id", None) if reply is not None else None
+            if reply_id and reply_id == topic:
+                reply_id = None
+            rows.append(
+                {
+                    "chat_id": chat_id_value,
+                    "msg_id": message.id,
+                    "date": int(message.date.timestamp()) if message.date else 0,
+                    "sender_id": sender_peer_id(message),
+                    "sender_name": sender_name(message, users, chats, chat_title(entity)),
+                    "text": text,
+                    "has_media": 1 if message.media is not None else 0,
+                    "topic_id": topic,
+                    "reply_to_msg_id": reply_id,
+                }
+            )
+        return rows
+
+    async def _fetch_history(self, peer, offset_id: int, limit: int):
+        return await self._run(
+            lambda client: client(
+                functions.messages.GetHistoryRequest(
+                    peer=peer,
+                    offset_id=int(offset_id),
+                    offset_date=None,
+                    add_offset=0,
+                    limit=int(limit),
+                    max_id=0,
+                    min_id=0,
+                    hash=0,
+                )
+            )
+        )
+
     async def index_chat(
         self,
         chat: str,
         limit: int = 5000,
         since_id: int | None = None,
         reset: bool = False,
+        direction: str = "auto",
     ) -> dict[str, Any]:
-        limit = clamp(limit, 1, 20000)
         entity = await self.resolve(chat)
+        return await self._index_chat_entity(
+            entity, limit=limit, since_id=since_id, reset=reset, direction=direction
+        )
+
+    async def _index_chat_entity(
+        self,
+        entity: Any,
+        *,
+        limit: int = 5000,
+        since_id: int | None = None,
+        reset: bool = False,
+        direction: str = "auto",
+    ) -> dict[str, Any]:
+        if direction not in {"auto", "new", "older"}:
+            raise TgSearchError(
+                "invalid_argument", "direction must be 'auto', 'new' or 'older'."
+            )
+        limit = clamp(limit, 1, 20000)
         chat_id_value = chat_id(entity)
         if chat_id_value is None:
-            raise TgSearchError("invalid_chat", f"Cannot determine the id of {chat!r}.")
+            raise TgSearchError("invalid_chat", "Cannot determine the chat id.")
         index = self.index
         if reset:
             index.delete_chat(chat_id_value)
-        min_id = int(since_id) if since_id is not None else 0
-        if not reset and not min_id:
-            min_id = index.last_msg_id(chat_id_value)
         index.upsert_chat(chat_id_value, chat_title(entity), chat_username(entity), chat_kind(entity))
-
+        initial_state = index.get_state(chat_id_value)
+        resuming_forward = (
+            initial_state["forward_offset_id"] > 0 and since_id is None
+        )
+        if resuming_forward:
+            floor = initial_state["forward_floor_id"] or initial_state["newest_msg_id"]
+        else:
+            floor = (
+                int(since_id)
+                if since_id is not None and int(since_id) >= 0
+                else initial_state["newest_msg_id"]
+            )
         peer = utils.get_input_peer(entity)
         text_limit = int(os.environ.get("TGSEARCH_INDEX_TEXT_LIMIT", "10000") or 10000)
-        offset_id = 0
-        scanned = 0
-        upserted = 0
-        max_seen = index.last_msg_id(chat_id_value)
+        budget = limit
         stopped = None
+        new_scanned = 0
+        new_upserted = 0
+        back_scanned = 0
+        back_upserted = 0
 
-        while scanned < limit:
-            chunk = min(100, limit - scanned)
-            try:
-                result = await self._run(
-                    lambda client: client(
-                        functions.messages.GetHistoryRequest(
-                            peer=peer,
-                            offset_id=offset_id,
-                            offset_date=None,
-                            add_offset=0,
-                            limit=chunk,
-                            max_id=0,
-                            min_id=0,
-                            hash=0,
-                        )
+        run_forward = direction == "new" or (
+            direction == "auto"
+            and (
+                initial_state["newest_msg_id"] > 0
+                or initial_state["forward_offset_id"] > 0
+                or since_id is not None
+            )
+        )
+        if run_forward and budget > 0:
+            state = index.get_state(chat_id_value)
+            started_from_top = (
+                not resuming_forward
+                and state["backfill_offset_id"] == 0
+                and not state["backfill_done"]
+            )
+            offset_id = initial_state["forward_offset_id"] if resuming_forward else 0
+            while budget > 0:
+                chunk = min(100, budget)
+                try:
+                    result = await self._fetch_history(peer, offset_id, chunk)
+                except errors.FloodWaitError as exc:
+                    stopped = {"reason": "flood_wait", "retry_after": int(exc.seconds)}
+                    break
+                messages = [message for message in result.messages if is_message(message)]
+                if not messages:
+                    index.apply_chunk(
+                        chat_id_value, [], forward_offset_id=0, forward_floor_id=0
                     )
+                    break
+                users, chats = entity_maps(result.users, result.chats)
+                self._add_entity(users, chats, entity)
+                selected = [message for message in messages if message.id > floor]
+                rows = self._index_rows(
+                    selected, chat_id_value, entity, users, chats, text_limit
                 )
-            except errors.FloodWaitError as exc:
-                stopped = {"reason": "flood_wait", "retry_after": int(exc.seconds)}
-                break
-            messages = [message for message in result.messages if is_message(message)]
-            if not messages:
-                break
-            users, chats = entity_maps(result.users, result.chats)
-            self._add_entity(users, chats, entity)
-            rows = []
-            for message in messages:
-                if message.id <= min_id:
-                    continue
-                text = (message.message or "")[:text_limit]
-                topic = topic_id_of(message)
-                reply = getattr(message, "reply_to", None)
-                reply_id = getattr(reply, "reply_to_msg_id", None) if reply is not None else None
-                if reply_id and reply_id == topic:
-                    reply_id = None
-                rows.append(
-                    {
-                        "chat_id": chat_id_value,
-                        "msg_id": message.id,
-                        "date": int(message.date.timestamp()) if message.date else 0,
-                        "sender_id": sender_peer_id(message),
-                        "sender_name": sender_name(message, users, chats, chat_title(entity)),
-                        "text": text,
-                        "has_media": 1 if message.media is not None else 0,
-                        "topic_id": topic,
-                        "reply_to_msg_id": reply_id,
-                    }
+                chunk_newest = max(message.id for message in messages)
+                page_finished = (
+                    len(messages) < chunk or messages[-1].id <= floor
                 )
-            if rows:
-                upserted += index.upsert_messages(rows)
-                max_seen = max(max_seen, max(row["msg_id"] for row in rows))
-            scanned += len(messages)
-            offset_id = messages[-1].id
-            if len(messages) < chunk or messages[-1].id <= min_id:
-                break
+                updates: dict[str, Any] = {
+                    "forward_offset_id": 0 if page_finished else messages[-1].id,
+                    "forward_floor_id": 0 if page_finished else floor,
+                }
+                if started_from_top:
+                    updates["backfill_offset_id"] = messages[-1].id
+                    if len(messages) < chunk:
+                        updates["backfill_done"] = True
+                index.apply_chunk(
+                    chat_id_value, rows, newest_msg_id=chunk_newest, **updates
+                )
+                new_scanned += len(messages)
+                new_upserted += len(rows)
+                # An idle top-page probe (nothing newer than the known head)
+                # must not eat the budget meant for backfilling older history.
+                if selected:
+                    budget -= len(messages)
+                offset_id = messages[-1].id
+                if page_finished:
+                    break
 
-        index.set_state(chat_id_value, max_seen)
+        if stopped is None and direction in {"auto", "older"} and budget > 0:
+            state = index.get_state(chat_id_value)
+            while budget > 0 and not state["backfill_done"]:
+                chunk = min(100, budget)
+                offset_id = state["backfill_offset_id"]
+                try:
+                    result = await self._fetch_history(peer, offset_id, chunk)
+                except errors.FloodWaitError as exc:
+                    stopped = {"reason": "flood_wait", "retry_after": int(exc.seconds)}
+                    break
+                messages = [message for message in result.messages if is_message(message)]
+                if not messages:
+                    index.apply_chunk(chat_id_value, [], backfill_done=True)
+                    state = index.get_state(chat_id_value)
+                    break
+                users, chats = entity_maps(result.users, result.chats)
+                self._add_entity(users, chats, entity)
+                rows = self._index_rows(
+                    messages, chat_id_value, entity, users, chats, text_limit
+                )
+                new_offset = messages[-1].id
+                done = len(messages) < chunk or new_offset <= 0
+                chunk_newest = max(message.id for message in messages)
+                index.apply_chunk(
+                    chat_id_value,
+                    rows,
+                    newest_msg_id=chunk_newest,
+                    backfill_offset_id=new_offset,
+                    backfill_done=done,
+                )
+                back_scanned += len(messages)
+                back_upserted += len(rows)
+                budget -= len(messages)
+                state = index.get_state(chat_id_value)
+
+        final_state = index.get_state(chat_id_value)
+        scanned = new_scanned + back_scanned
+        upserted = new_upserted + back_upserted
         response: dict[str, Any] = {
             "ok": True,
             "chat": chat_entry(entity),
+            "direction": direction,
             "scanned": scanned,
             "upserted": upserted,
-            "indexed_total": index.count_chat(chat_id_value),
-            "last_msg_id": max_seen,
-            "since_id": min_id,
+            "indexed_total": final_state["messages"],
+            "last_msg_id": final_state["newest_msg_id"],
+            "since_id": floor,
             "reset": reset,
+            "new": {"scanned": new_scanned, "upserted": new_upserted},
+            "backfill": {
+                "scanned": back_scanned,
+                "upserted": back_upserted,
+                "done": final_state["backfill_done"],
+            },
+            "state": {
+                "newest_msg_id": final_state["newest_msg_id"],
+                "backfill_offset_id": final_state["backfill_offset_id"],
+                "backfill_done": final_state["backfill_done"],
+                "forward_offset_id": final_state["forward_offset_id"],
+                "forward_floor_id": final_state["forward_floor_id"],
+                "oldest_msg_id": final_state["oldest_msg_id"],
+                "oldest_date": final_state["oldest_date"],
+                "newest_date": final_state["newest_date"],
+                "messages": final_state["messages"],
+            },
             "index": index.stats(),
         }
         if stopped:
             response["stopped"] = stopped
-            response["hint"] = "Telegram asked to wait. Re-run tg_index_chat later to continue from the saved state."
+            response["hint"] = (
+                "Telegram asked to wait. Re-run tg_index_chat later to continue "
+                "from the saved cursor."
+            )
         elif scanned == 0 or upserted == 0:
             response["note"] = "Nothing new to index for this chat."
         return response
@@ -1157,6 +1294,10 @@ class TelegramService:
             response["chat_ids"] = chat_ids
         if unresolved:
             response["unresolved_chats"] = unresolved
+        partial_chats = index.incomplete_chats(chat_ids or None)
+        if partial_chats:
+            response["partial_index"] = True
+            response["partial_chats"] = partial_chats
         if relaxed:
             response["relaxed"] = True
             response["note"] = (
@@ -1168,6 +1309,137 @@ class TelegramService:
                 "No local matches. This chat may not be indexed yet: run tg_index_chat, "
                 "or use tg_search_messages for server-side Telegram search."
             )
+            if partial_chats:
+                response["note"] += (
+                    " Some indexed chats are not fully backfilled; run "
+                    'tg_index_chat(chat=..., direction="older") to continue.'
+                )
+        return response
+
+    async def index_status(
+        self,
+        chat: str | None = None,
+        limit: int = 50,
+        only_incomplete: bool = False,
+    ) -> dict[str, Any]:
+        index = self.index
+        chat_ids = None
+        if chat is not None:
+            resolved = index.find_chat(chat)
+            if resolved is None:
+                raise TgSearchError(
+                    "chat_not_found",
+                    f"No indexed chat matches {chat!r}.",
+                    "Run tg_index_chat for that chat first.",
+                )
+            chat_ids = [resolved]
+        states = index.list_states(
+            limit=clamp(limit, 1, 200),
+            chat_ids=chat_ids,
+            only_incomplete=bool(only_incomplete),
+        )
+        response: dict[str, Any] = {
+            "ok": True,
+            "returned": len(states),
+            "chats": states,
+            "summary": index.state_summary(),
+            "index": index.stats(),
+        }
+        if not states:
+            if chat is not None:
+                response["note"] = "No index state recorded for that chat."
+            elif only_incomplete:
+                response["note"] = "All indexed chats are fully backfilled."
+            else:
+                response["note"] = "The local index is empty: run tg_index_chat or tg_index_dialogs."
+        return response
+
+    async def index_dialogs(
+        self,
+        scope: str = "dialogs",
+        kinds: list[str] | None = None,
+        exclude_archived: bool = False,
+        per_chat_limit: int = 1000,
+        total_limit: int = 10000,
+        direction: str = "auto",
+    ) -> dict[str, Any]:
+        if scope != "dialogs":
+            raise TgSearchError("invalid_argument", "scope must be 'dialogs'.")
+        if direction not in {"auto", "new", "older"}:
+            raise TgSearchError(
+                "invalid_argument", "direction must be 'auto', 'new' or 'older'."
+            )
+        allowed_kinds = {"channel", "supergroup", "group", "user", "bot"}
+        if kinds:
+            unknown = [kind for kind in kinds if kind not in allowed_kinds]
+            if unknown:
+                raise TgSearchError(
+                    "invalid_argument",
+                    f"Unknown kind {unknown[0]!r}. Use: {', '.join(sorted(allowed_kinds))}.",
+                )
+        per_chat_limit = clamp(per_chat_limit, 1, 20000)
+        total_limit = clamp(total_limit, 1, 100000)
+        index = self.index
+        items = await self.dialogs()
+        candidates = []
+        for dialog, archived in items:
+            if exclude_archived and archived:
+                continue
+            entity = getattr(dialog, "entity", None)
+            if entity is None:
+                continue
+            if kinds and chat_kind(entity) not in kinds:
+                continue
+            candidates.append(entity)
+        remaining = total_limit
+        touched = 0
+        scanned = 0
+        upserted = 0
+        stopped = None
+        partial_chats: list[dict[str, Any]] = []
+        for entity in candidates:
+            if remaining <= 0:
+                break
+            per = min(per_chat_limit, remaining)
+            result = await self._index_chat_entity(
+                entity, limit=per, direction=direction
+            )
+            touched += 1
+            scanned += result["scanned"]
+            upserted += result["upserted"]
+            remaining -= result["scanned"]
+            if not result["backfill"]["done"]:
+                partial_chats.append(
+                    {
+                        "chat_id": result["chat"]["chat_id"],
+                        "title": result["chat"]["title"],
+                        "ref": result["chat"]["ref"],
+                    }
+                )
+            if result.get("stopped"):
+                stopped = result["stopped"]
+                break
+        response: dict[str, Any] = {
+            "ok": True,
+            "direction": direction,
+            "chats_considered": len(candidates),
+            "chats_touched": touched,
+            "scanned": scanned,
+            "upserted": upserted,
+            "partial_chats": partial_chats,
+            "summary": index.state_summary(),
+            "index": index.stats(),
+        }
+        if stopped:
+            response["stopped"] = stopped
+            response["hint"] = (
+                "Telegram asked to wait. Re-run tg_index_dialogs later: every chat "
+                "keeps its own cursor, so it continues from the saved state."
+            )
+        elif not candidates:
+            response["note"] = "No dialogs matched the filters."
+        elif scanned == 0:
+            response["note"] = "Nothing new to index for the selected dialogs."
         return response
 
     async def status(self) -> dict[str, Any]:

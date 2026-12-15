@@ -185,7 +185,9 @@ that is exactly what the script does.
 | `tg_search_messages` | **Server-side search inside one chat**: query, kind, dates, sender, topic. |
 | `tg_search_global` | Search across every chat the account can see. |
 | `tg_get_messages` | History by `ids` / `before_id` / `after_id` / `around_id`. |
-| `tg_index_chat` | Build/refresh the optional local FTS5 index for one chat. |
+| `tg_index_chat` | Build/refresh the optional local FTS5 index for one chat; resumable `new` / `older` backfill. |
+| `tg_index_dialogs` | Index dialogs in bulk within budgets, continuing each chat's saved cursors. |
+| `tg_index_status` | Per-chat index coverage, partial/stale state, offline. |
 | `tg_search_index` | Local search across indexed chats with date/sender/media filters; OR fallback. |
 
 `chat` accepts `@username`, `https://t.me/...` links, and numeric ids
@@ -218,10 +220,22 @@ Server-side search is exact but capped by Telegram's own tokenizer. For large
 histories you query repeatedly, or for offline search:
 
 ```
-tg_index_chat("@big_channel", limit=20000)   # incremental on later runs
+tg_index_chat("@big_channel", limit=20000)   # new messages + resumable backfill
+tg_index_dialogs(total_limit=10000)          # backfill/refresh dialogs in bulk
+tg_index_status(only_incomplete=True)        # what still needs older history
 tg_search_index("шарп коэффициент")          # prefix match, Russian-friendly
 tg_search_index("шарп цена", chats=["@big_channel", "@deals"], min_date="2026-01-01")
 ```
+
+Indexing keeps two independent cursors per chat: new messages since the
+indexed maximum and a resumable backfill down through older history. Large
+histories are covered across repeated calls; `tg_index_chat(direction="new")`
+refreshes only new messages, `direction="older"` continues the backfill, and
+`auto` does both within the budget. On `FloodWait` the response carries
+`stopped.retry_after` and the saved cursors, so the next call continues from
+the same place without gaps. `state.backfill_done=false` means older history
+may still be missing; `tg_search_index` sets `partial_index: true` and lists
+`partial_chats` when the searched chats are not fully backfilled yet.
 
 `tg_search_index` searches **all indexed chats** unless you pass `chat` or
 `chats`, and filters by date range, sender, media and topic. With
