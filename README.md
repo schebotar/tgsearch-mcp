@@ -143,6 +143,48 @@ Or from the CLI: `codex mcp add telegram -- tgsearch-mcp serve`.
 `serve` is the default, so `"args": []` works too. Use `python -m tgsearch_mcp`
 if you installed the package into a specific interpreter.
 
+## HTTP mode (optional)
+
+`serve` can also expose MCP over HTTP so one host instance can serve sandbox
+VMs without sharing `config.json`, `api_id`/`api_hash`, the session string or
+the local index:
+
+```sh
+tgsearch-mcp serve --transport streamable-http --host 127.0.0.1 --port 8788 --json-response
+```
+
+The default `stdio` mode and port choice are unchanged. Available flags:
+`--transport {stdio,streamable-http}`, `--host`, `--port`, `--path`,
+`--stateless-http`, `--json-response`/`--no-json-response`, and repeatable
+`--allowed-host`. A non-loopback listener requires a bearer token.
+
+HTTP mode provides:
+
+- `POST/GET <path>` — Streamable HTTP MCP (default `/mcp`);
+- `GET /healthz` — `{"status":"ok","version":"...","logged_in":...}` without
+  a token, never exposing paths or secrets;
+- bearer auth via `TGSEARCH_HTTP_TOKEN` or `TGSEARCH_HTTP_TOKEN_FILE` (mode
+  `0600`, ≥32 characters), checked in constant time with `401` +
+  `WWW-Authenticate: Bearer` on failure; `/healthz` is exempt;
+- DNS-rebinding allowlist, JSON audit logs on stderr, token-bucket rate limit
+  and a semaphore for heavy indexing calls (all tunable via the env table).
+
+Example client config:
+
+```json
+{
+  "mcpServers": {
+    "telegram": {
+      "url": "http://127.0.0.1:8788/mcp",
+      "headers": { "Authorization": "Bearer ${TGSEARCH_TOKEN}" }
+    }
+  }
+}
+```
+
+Use a token for any non-loopback listener, and keep the port behind your
+firewall; the server refuses to bind a non-loopback address without auth.
+
 ## Verify it works
 
 No Telegram account needed:
@@ -155,7 +197,7 @@ python scripts/verify.py      # live: boots the server like a real host
 ```
 
 `scripts/smoke.py` is what CI runs: empty temp directory, no `TG_*` variables,
-no network — it checks the 11-tool catalog and that `tg_status` degrades softly.
+no network — it checks the 13-tool catalog and that `tg_status` degrades softly.
 `scripts/verify.py` prints the same catalog and calls `tg_status`; when the
 session is authorized it also runs find → search → context. Exit codes:
 `0` ok, `1` protocol failure, `2` not logged in yet.
@@ -305,6 +347,14 @@ server-side.
 | `TGSEARCH_INCLUDE_ARCHIVED` | `true` | Include archived dialogs |
 | `TGSEARCH_DIALOG_TTL` | `300` | Dialog cache TTL, seconds |
 | `TGSEARCH_INDEX_TEXT_LIMIT` | `10000` | Max chars stored per message |
+| `TGSEARCH_HTTP_TOKEN` | — | HTTP bearer token (≥32 chars; required for non-loopback) |
+| `TGSEARCH_HTTP_TOKEN_FILE` | — | File with bearer token (`0600`), read at startup |
+| `TGSEARCH_HTTP_ALLOWED_HOSTS` | `host:port` from CLI | DNS-rebinding Host allowlist (comma/space separated) |
+| `TGSEARCH_HTTP_MAX_SESSIONS` | `32` | Max concurrent stateful MCP sessions |
+| `TGSEARCH_HTTP_SESSION_IDLE_TIMEOUT` | `1800` | Idle session timeout, seconds |
+| `TGSEARCH_HTTP_MAX_BODY_BYTES` | `4194304` | Max HTTP request body (4 MiB) |
+| `TGSEARCH_HTTP_RATE_PER_MIN` | `60` | Tool calls per minute per client token/IP |
+| `TGSEARCH_HTTP_MAX_CONCURRENT` | `4` | Concurrent heavy indexing calls (`tg_index_*`) |
 
 ## Limitations
 
@@ -340,10 +390,12 @@ the tag and publishes to PyPI via trusted publishing.
 
 ## Security
 
-This server runs **locally over stdio**: your Telegram data goes from
-Telegram to your machine and then to the model provider you already use. There
-is no hosted copy, no account to register and no OAuth token — unlike hosted
-Telegram MCP services, which necessarily see the messages server-side.
+This server runs **locally** (stdio by default, optional HTTP on loopback or a
+private gateway): your Telegram data goes from Telegram to your machine and
+then to the model provider you already use. There is no hosted copy, no
+account to register and no OAuth token — unlike hosted Telegram MCP services,
+which necessarily see the messages server-side. In HTTP mode require a bearer
+token; never expose an unauthenticated listener on an external interface.
 
 The session string is a **full credential for your Telegram account** — anyone
 who has it can act as you. It is stored with mode `0600` under

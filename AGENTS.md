@@ -22,6 +22,10 @@ Read-only Telegram search для MCP-хостов: поиск чата, серв
   При отладке проверяй только «задан / не задан».
 - **Значения из конфига — не в stdout MCP-сервера.** stdout занят протоколом;
   диагностика идёт в stderr.
+- **HTTP-режим не отдаёт секреты и не стартует без защиты.** На не-loopback
+  без bearer-токена (`TGSEARCH_HTTP_TOKEN`/`_FILE`) запуск запрещён;
+  `/healthz` отдаёт только `status`/`version`/`logged_in`; токены, session,
+  `api_hash` и тексты сообщений не попадают в аудит-логи.
 - **Страница `setup` — только loopback и только со своим ключом.** Она
   слушает `127.0.0.1`, требует одноразовый ключ из терминала и никогда не
   отдаёт session string в JSON. Пароль 2FA живёт в памяти один вызов. Перед
@@ -53,7 +57,8 @@ Python ≥ 3.10, `mcp` (stdio), `telethon`, `pydantic`, `qrcode`, hatchling.
 
 | Файл | Ответственность |
 | --- | --- |
-| `src/tgsearch_mcp/cli.py` | `login` (QR/телефон), `logout`, `status`, `setup`, `serve`; argparse-граница |
+| `src/tgsearch_mcp/cli.py` | `login` (QR/телефон), `logout`, `status`, `setup`, `serve` (stdio/HTTP); argparse-граница |
+| `src/tgsearch_mcp/http.py` | HTTP-транспорт `serve`: bearer-middleware, `/healthz`, rate limit, семафор, JSON-аудит |
 | `src/tgsearch_mcp/onboarding.py` | Локальная веб-страница входа: QR, 2FA, сниппеты клиентов |
 | `src/tgsearch_mcp/server.py` | `MCPServer`, 13 инструментов, тонкие обёртки над `TelegramService` |
 | `src/tgsearch_mcp/telegram.py` | Telethon-клиент, поиск, история, топики, участники, контакты, индексация, `status()` |

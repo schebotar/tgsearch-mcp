@@ -4,6 +4,27 @@
 Версия пакета берётся из `src/tgsearch_mcp/__init__.py`; тег `vX.Y.Z`
 ставится на коммит в `main`.
 
+## 0.5.0 — 2026-12-17
+
+### Добавлено
+
+- `tgsearch-mcp serve` получил транспорт `streamable-http` (по умолчанию
+  остаётся `stdio`): флаги `--host`, `--port`, `--path`,
+  `--stateless-http`, `--json-response`/`--no-json-response`, `--allowed-host`.
+- HTTP-режим: `GET /healthz` (`status`, `version`, `logged_in`), bearer-аутентификация
+  по `TGSEARCH_HTTP_TOKEN`/`TGSEARCH_HTTP_TOKEN_FILE` с constant-time проверкой и
+  `401`/`WWW-Authenticate`, DNS-rebinding allowlist, лимиты сессий/размера тела,
+  rate limit на инструменты и семафор для тяжёлых `tg_index_*`.
+- Аудит в stderr JSON-строками: старт/стоп, сессии, `tool_call` с длительностью,
+  `ok`, `error_code`, клиентом и `request_id`; секреты, аргументы и тексты
+  сообщений не логируются.
+- Тесты HTTP-режима: unit (CLI, middleware, лимиты, логи) и интеграционные
+  (MCP-клиент по streamable-http, 401, stateless, stdio-регресс, SIGTERM).
+
+### Изменено
+
+- README: раздел про опциональный HTTP-режим и env-таблица HTTP-настроек.
+
 ## 0.4.0 — 2026-12-15
 
 ### Добавлено

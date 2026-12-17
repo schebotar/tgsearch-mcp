@@ -141,11 +141,34 @@ async def _cmd_status(_args: argparse.Namespace) -> int:
     print(json.dumps(result, indent=2, ensure_ascii=False))
     return 0 if result.get("ok") else 1
 
-def _cmd_serve(_args: argparse.Namespace) -> int:
-    from .server import mcp
+def _cmd_serve(args: argparse.Namespace) -> int:
+    transport = getattr(args, "transport", "stdio")
+    if transport == "stdio":
+        from .server import mcp
 
-    mcp.run("stdio")
-    return 0
+        mcp.run("stdio")
+        return 0
+
+    from .http import HttpConfigError, load_http_settings, run_http_server
+
+    try:
+        settings = load_http_settings(args)
+    except HttpConfigError as exc:
+        print(f"tgsearch-mcp: {exc}", file=sys.stderr)
+        return 2
+    try:
+        return run_http_server(settings)
+    except HttpConfigError as exc:
+        print(f"tgsearch-mcp: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"tgsearch-mcp: could not start HTTP server: {exc}", file=sys.stderr)
+        return 1
+    except SystemExit as exc:  # uvicorn exits on bind/config errors
+        code = exc.code
+        if code is None:
+            return 1
+        return code if isinstance(code, int) else 1
 
 def _cmd_setup(args: argparse.Namespace) -> int:
     from .onboarding import run_setup
@@ -180,7 +203,40 @@ def build_parser() -> argparse.ArgumentParser:
     setup.add_argument("--no-browser", action="store_true", help="do not open a browser")
     setup.set_defaults(func=_cmd_setup)
 
-    serve = sub.add_parser("serve", help="Run the MCP server over stdio (default).")
+    serve = sub.add_parser(
+        "serve",
+        help="Run the MCP server (stdio by default, optionally streamable-http).",
+    )
+    serve.add_argument(
+        "--transport",
+        choices=("stdio", "streamable-http"),
+        default="stdio",
+        help="MCP transport (default: stdio).",
+    )
+    serve.add_argument("--host", default="127.0.0.1", help="HTTP listen address (default: 127.0.0.1).")
+    serve.add_argument("--port", type=int, default=8788, help="HTTP port (default: 8788).")
+    serve.add_argument(
+        "--path",
+        default="/mcp",
+        help="Streamable HTTP endpoint path (default: /mcp).",
+    )
+    serve.add_argument(
+        "--stateless-http",
+        action="store_true",
+        help="Create a fresh MCP session per HTTP request (no session state).",
+    )
+    serve.add_argument(
+        "--json-response",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Return plain JSON responses for streamable HTTP (default: enabled).",
+    )
+    serve.add_argument(
+        "--allowed-host",
+        action="append",
+        default=None,
+        help="Allowed Host header for DNS-rebinding protection (repeatable).",
+    )
     serve.set_defaults(func=_cmd_serve)
     return parser
 
